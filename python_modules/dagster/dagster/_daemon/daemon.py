@@ -1,6 +1,7 @@
 import datetime
 import logging
 import os
+import platform
 import random
 import sys
 import time
@@ -50,6 +51,22 @@ def _get_error_sleep_interval():
 
 def get_telemetry_daemon_session_id() -> str:
     return _telemetry_daemon_session_id
+
+
+def _get_daemon_peak_rss_mb() -> Optional[float]:
+    """Get peak RSS memory usage in MB using stdlib resource module.
+
+    Returns None on platforms where resource module is unavailable (Windows).
+    On macOS ru_maxrss is in bytes; on Linux it is in KB.
+    """
+    try:
+        import resource
+
+        rusage = resource.getrusage(resource.RUSAGE_SELF)
+        divisor = 1 if platform.system() == "Darwin" else 1024
+        return round(rusage.ru_maxrss / divisor / 1024, 1)
+    except Exception:
+        return None
 
 
 class SpanMarker(Enum):
@@ -199,6 +216,17 @@ class DagsterDaemon(AbstractContextManager, ABC, Generic[TContext]):
                 errors=[error for (error, timestamp) in self._errors],
             )
         )
+
+        # Log memory usage at each heartbeat for monitoring/alerting in
+        # long-running deployments. Uses stdlib resource module (no extra deps).
+        peak_rss_mb = _get_daemon_peak_rss_mb()
+        if peak_rss_mb is not None:
+            self._logger.info(
+                "Daemon heartbeat [%s] - peak RSS: %.1f MB",
+                daemon_type,
+                peak_rss_mb,
+            )
+
         if (
             not self._last_log_time
             or (curr_time - self._last_log_time).total_seconds() >= TELEMETRY_LOGGING_INTERVAL

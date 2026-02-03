@@ -72,6 +72,24 @@ class QueuedRunCoordinatorDaemon(IntervalDaemon):
     def daemon_type(cls) -> str:
         return "QUEUED_RUN_COORDINATOR"
 
+    def _cleanup_stale_state(self, instance: DagsterInstance, now: float) -> None:
+        """Prune expired location timeouts and stale blocked run IDs to prevent
+        unbounded memory growth in long-running daemon processes.
+        """
+        with self._location_timeouts_lock:
+            self._location_timeouts = {
+                loc: timeout for loc, timeout in self._location_timeouts.items() if timeout > now
+            }
+        with self._global_concurrency_blocked_runs_lock:
+            if self._global_concurrency_blocked_runs:
+                queued_run_ids = {
+                    r.run_id
+                    for r in instance.get_runs(
+                        filters=RunsFilter(statuses=[DagsterRunStatus.QUEUED])
+                    )
+                }
+                self._global_concurrency_blocked_runs &= queued_run_ids
+
     def run_iteration(
         self,
         workspace_process_context: IWorkspaceProcessContext,
@@ -89,6 +107,8 @@ class QueuedRunCoordinatorDaemon(IntervalDaemon):
             check.failed("Got invalid run queue config")
 
         instance = workspace_process_context.instance
+        now = fixed_iteration_time or time.time()
+        self._cleanup_stale_state(instance, now)
         runs_to_dequeue = self._get_runs_to_dequeue(
             instance, concurrency_config, fixed_iteration_time=fixed_iteration_time
         )

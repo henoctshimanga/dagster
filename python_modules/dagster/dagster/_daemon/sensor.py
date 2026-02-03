@@ -466,12 +466,22 @@ def execute_sensor_iteration(
             if sensor_tick_futures is None:
                 check.failed("sensor_tick_futures dict must be passed with threadpool_executor")
 
-            # only allow one tick per sensor to be in flight
-            if (
-                sensor.selector_id in sensor_tick_futures
-                and not sensor_tick_futures[sensor.selector_id].done()
-            ):
-                continue
+            # Clean up completed futures to prevent memory accumulation.
+            # Matches the cleanup pattern used by the scheduler daemon.
+            if sensor.selector_id in sensor_tick_futures:
+                if sensor_tick_futures[sensor.selector_id].done():
+                    try:
+                        sensor_tick_futures[sensor.selector_id].result()
+                    except Exception:
+                        DaemonErrorCapture.process_exception(
+                            exc_info=sys.exc_info(),
+                            logger=logger,
+                            log_message=f"Error processing sensor tick for {sensor.name}",
+                        )
+                    del sensor_tick_futures[sensor.selector_id]
+                else:
+                    # only allow one tick per sensor to be in flight
+                    continue
 
             future = threadpool_executor.submit(
                 _process_tick,

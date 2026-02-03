@@ -202,6 +202,8 @@ class DefaultRunLauncher(RunLauncher, ConfigurableClass):
             ]
 
             if len(active_run_ids) == 0:
+                # Prune completed run IDs to prevent unbounded memory growth
+                self._run_ids = set(active_run_ids)
                 return
 
             if total_time >= timeout:
@@ -210,3 +212,6 @@ class DefaultRunLauncher(RunLauncher, ConfigurableClass):
             total_time += interval
             time.sleep(interval)
             interval = interval * 2
+
+    def dispose(self):
+        self._run_ids.clear()

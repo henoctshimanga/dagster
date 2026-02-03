@@ -865,6 +865,10 @@ class DagsterInstance(
             self._schedule_storage.migrate(print_fn)  # type: ignore  # (possible none)
 
     def dispose(self) -> None:
+        # Clear in-memory caches to release references to callbacks and events
+        self._subscribers.clear()
+        self._event_buffer.clear()
+
         StorageMethods.dispose(self)
         if self._run_coordinator:
             self._run_coordinator.dispose()

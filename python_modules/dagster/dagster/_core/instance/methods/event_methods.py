@@ -279,6 +279,19 @@ class EventMethods:
             for sub in self._subscribers_impl[run_id]:
                 sub(event)
 
+            # Clean up subscribers for completed runs to prevent unbounded memory growth.
+            # Terminal events mean no further events will be emitted for this run_id.
+            if event.dagster_event and event.dagster_event.is_job_event:
+                from dagster._core.events import DagsterEventType
+
+                _RUN_TERMINAL_EVENTS = {
+                    DagsterEventType.RUN_SUCCESS,
+                    DagsterEventType.RUN_FAILURE,
+                    DagsterEventType.RUN_CANCELED,
+                }
+                if event.dagster_event.event_type in _RUN_TERMINAL_EVENTS:
+                    self._subscribers_impl.pop(run_id, None)
+
     def _should_retry_run(self, run, run_failure_reason):
         """Helper method to check if run should be retried."""
         from typing import cast
