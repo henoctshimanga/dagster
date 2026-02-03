@@ -63,8 +63,12 @@ def _get_daemon_peak_rss_mb() -> Optional[float]:
         import resource
 
         rusage = resource.getrusage(resource.RUSAGE_SELF)
-        divisor = 1 if platform.system() == "Darwin" else 1024
-        return round(rusage.ru_maxrss / divisor / 1024, 1)
+        if platform.system() == "Darwin":
+            # macOS reports ru_maxrss in bytes
+            return round(rusage.ru_maxrss / (1024 * 1024), 1)
+        else:
+            # Linux reports ru_maxrss in KB
+            return round(rusage.ru_maxrss / 1024, 1)
     except Exception:
         return None
 

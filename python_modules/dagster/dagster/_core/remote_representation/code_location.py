@@ -844,6 +844,12 @@ class GrpcServerCodeLocation(CodeLocation):
             self._heartbeat_thread.join()
             self._heartbeat_thread = None
 
+        # Release cached job snapshots to free memory in long-running processes
+        if hasattr(self, "_job_snaps_by_name"):
+            self._job_snaps_by_name.clear()
+        if hasattr(self, "_job_snaps_by_snapshot_id"):
+            self._job_snaps_by_snapshot_id.clear()
+
     @property
     def is_reload_supported(self) -> bool:
         return True

@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 import threading
 import time
@@ -24,6 +25,7 @@ from dagster._grpc.types import (
     CancelExecutionRequest,
     CancelExecutionResult,
     ExecuteExternalJobArgs,
+    GetCurrentRunsResult,
     SensorExecutionArgs,
     ShutdownServerResult,
     StartRunResult,
@@ -35,6 +37,9 @@ if TYPE_CHECKING:
     from dagster._grpc.client import DagsterGrpcClient
 
 CLEANUP_TICK = 1
+RUN_CLIENT_PRUNE_INTERVAL_SECONDS = int(
+    os.getenv("DAGSTER_PROXY_SERVER_RUN_CLIENT_PRUNE_INTERVAL_SECONDS", "5")
+)
 
 
 class DagsterProxyApiServicer(DagsterApiServicer):
@@ -120,6 +125,7 @@ class DagsterProxyApiServicer(DagsterApiServicer):
         # Map runs to the client that launched them, so that we can route
         # termination requests
         self._run_clients: dict[str, DagsterGrpcClient] = {}
+        self._last_run_client_prune_time = 0.0
 
         self._reload_location()
 
@@ -180,12 +186,16 @@ class DagsterProxyApiServicer(DagsterApiServicer):
         if old_heartbeat_thread:
             old_heartbeat_thread.join()
 
+        self._run_clients.clear()
+
         return dagster_api_pb2.ReloadCodeReply()
 
     def cleanup(self):
         # In case ShutdownServer was not called
         self._shutdown_once_executions_finish_event.set()
         self._grpc_server_registry.shutdown_all_processes()
+
+        self._run_clients.clear()
 
         if self._client_heartbeat_shutdown_event:
             self._client_heartbeat_shutdown_event.set()
@@ -208,6 +218,8 @@ class DagsterProxyApiServicer(DagsterApiServicer):
             self._server_termination_event.wait(CLEANUP_TICK)
             if self._server_termination_event.is_set():
                 break
+
+            self._prune_run_clients()
 
             if self._shutdown_once_executions_finish_event.is_set():
                 if self._grpc_server_registry.are_all_servers_shut_down():
@@ -341,6 +353,7 @@ class DagsterProxyApiServicer(DagsterApiServicer):
         try:
             self._shutdown_once_executions_finish_event.set()
             self._grpc_server_registry.shutdown_all_processes()
+            self._run_clients.clear()
             return dagster_api_pb2.ShutdownServerReply(
                 serialized_shutdown_server_result=serialize_value(
                     ShutdownServerResult(success=True, serializable_error_info=None)
@@ -410,4 +423,42 @@ class DagsterProxyApiServicer(DagsterApiServicer):
         client = self._client
 
         self._run_clients[run_id] = client  # pyright: ignore[reportArgumentType]
-        return client._get_response("StartRun", request)  # noqa  # pyright: ignore[reportOptionalMemberAccess]
+        reply = client._get_response("StartRun", request)  # noqa  # pyright: ignore[reportOptionalMemberAccess]
+        # Remove run client entry if the run failed to start, to prevent
+        # unbounded growth of _run_clients for runs that never execute.
+        try:
+            start_run_result = deserialize_value(reply.serialized_start_run_result, StartRunResult)
+            if not start_run_result.success:
+                self._run_clients.pop(run_id, None)
+        except Exception:
+            self._run_clients.pop(run_id, None)
+        return reply
+
+    def _prune_run_clients(self) -> None:
+        """Periodically remove entries from _run_clients for runs that are no longer
+        executing on the underlying server, to prevent unbounded memory growth.
+        """
+        if not self._client:
+            if self._run_clients:
+                self._run_clients.clear()
+            return
+
+        if RUN_CLIENT_PRUNE_INTERVAL_SECONDS <= 0:
+            return
+
+        now = time.time()
+        if now - self._last_run_client_prune_time < RUN_CLIENT_PRUNE_INTERVAL_SECONDS:
+            return
+        self._last_run_client_prune_time = now
+
+        try:
+            current_runs = deserialize_value(
+                self._client.get_current_runs(), GetCurrentRunsResult
+            ).current_runs
+        except Exception:
+            return
+
+        current_run_ids = set(current_runs)
+        stale_run_ids = [run_id for run_id in self._run_clients if run_id not in current_run_ids]
+        for run_id in stale_run_ids:
+            self._run_clients.pop(run_id, None)

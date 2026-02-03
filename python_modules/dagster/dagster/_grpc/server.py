@@ -130,9 +130,32 @@ CLEANUP_TICK = 0.5
 STREAMING_CHUNK_SIZE = 4000000
 
 UTILIZATION_METRICS_RETRIEVAL_INTERVAL = 30
+# How often the cleanup thread logs resource usage (seconds)
+_RESOURCE_LOG_INTERVAL = 60
 
 _METRICS_LOCK = threading.Lock()
 METRICS_RETRIEVAL_FUNCTIONS = set()
+
+
+def _get_server_rss_mb() -> Optional[float]:
+    """Get peak RSS memory usage in MB using stdlib resource module.
+
+    Returns None on platforms where resource module is unavailable (Windows).
+    On macOS ru_maxrss is in bytes; on Linux it is in KB.
+    """
+    try:
+        import platform
+        import resource as resource_mod
+
+        rusage = resource_mod.getrusage(resource_mod.RUSAGE_SELF)
+        if platform.system() == "Darwin":
+            # macOS reports ru_maxrss in bytes
+            return round(rusage.ru_maxrss / (1024 * 1024), 1)
+        else:
+            # Linux reports ru_maxrss in KB
+            return round(rusage.ru_maxrss / 1024, 1)
+    except Exception:
+        return None
 
 
 def get_auto_restart_code_server_interval() -> int:
@@ -516,6 +539,12 @@ class DagsterApiServer(DagsterApiServicer):
             self.__heartbeat_thread.join()
         self.__cleanup_thread.join()
 
+        # Clear execution tracking state to release Process/InstanceRef references
+        with self._execution_lock:
+            self._executions.clear()
+            self._termination_events.clear()
+            self._termination_times.clear()
+
         self._exit_stack.close()
 
     def _heartbeat_thread(self, heartbeat_timeout: float) -> None:
@@ -531,12 +560,27 @@ class DagsterApiServer(DagsterApiServicer):
                 self._shutdown_once_executions_finish_event.set()
 
     def _cleanup_thread(self) -> None:
+        last_resource_log_time = 0.0
         while True:
             self._server_termination_event.wait(CLEANUP_TICK)
             if self._server_termination_event.is_set():
                 break
 
             self._check_for_orphaned_runs()
+
+            # Periodically log resource usage for observability
+            now = time.time()
+            if now - last_resource_log_time >= _RESOURCE_LOG_INTERVAL:
+                last_resource_log_time = now
+                rss_mb = _get_server_rss_mb()
+                with self._execution_lock:
+                    active_runs = len(self._executions)
+                if rss_mb is not None:
+                    self._logger.info(
+                        "gRPC server resource check - peak RSS: %.1f MB, active runs: %d",
+                        rss_mb,
+                        active_runs,
+                    )
 
     def _check_for_orphaned_runs(self) -> None:
         with self._execution_lock:
@@ -1691,6 +1735,15 @@ class GrpcServerProcess:
                     self.create_client().shutdown_server()
                 except DagsterUserCodeUnreachableError:
                     pass
+
+    def shutdown_server_and_wait(self, timeout: int = 30) -> None:
+        """Shut down the server and wait for the process to terminate.
+
+        Combines shutdown_server() and wait() for deterministic cleanup
+        of old server processes during reloads and shutdown.
+        """
+        self.shutdown_server()
+        self.wait(timeout=timeout)
 
     def __del__(self):
         if self._server_process and self._shutdown is False and not self._heartbeat:

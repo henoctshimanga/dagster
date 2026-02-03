@@ -1,3 +1,4 @@
+import logging
 import sys
 import threading
 from contextlib import AbstractContextManager
@@ -101,6 +102,8 @@ class GrpcServerRegistry(AbstractContextManager):
         self._cleanup_thread_shutdown_event: Optional[threading.Event] = None
         self._cleanup_thread: Optional[threading.Thread] = None
 
+        self._logger = logging.getLogger("dagster.grpc.server_registry")
+
         self._log_level = check.str_param(log_level, "log_level")
         self._inject_env_vars_from_instance = inject_env_vars_from_instance
         self._container_image = container_image
@@ -139,12 +142,31 @@ class GrpcServerRegistry(AbstractContextManager):
         check.inst_param(code_location_origin, "code_location_origin", CodeLocationOrigin)
         with self._lock:
             origin_id = code_location_origin.get_id()
+            old_entry = self._active_entries.get(origin_id)
             if origin_id in self._active_entries:
                 # Free the map entry for this origin so that _get_grpc_endpoint will create
                 # a new process
                 del self._active_entries[origin_id]
 
-            return self._get_grpc_endpoint(code_location_origin)
+            endpoint = self._get_grpc_endpoint(code_location_origin)
+
+        # Signal the old process to shut down outside the lock. Use non-blocking
+        # shutdown_server() rather than shutdown_server_and_wait() because:
+        # 1. The proxy server may also call shutdown on the old client
+        # 2. The heartbeat TTL ensures the old process will die regardless
+        # 3. The cleanup thread removes dead processes from _all_processes
+        if isinstance(old_entry, ServerRegistryEntry):
+            try:
+                self._logger.info(
+                    "Reloaded gRPC server for location %s. Shutting down old process pid=%s.",
+                    code_location_origin.location_name,
+                    old_entry.process.pid,
+                )
+            except Exception:
+                pass
+            old_entry.process.shutdown_server()
+
+        return endpoint
 
     def get_grpc_endpoint(
         self, code_location_origin: ManagedGrpcPythonEnvCodeLocationOrigin
@@ -215,6 +237,14 @@ class GrpcServerRegistry(AbstractContextManager):
                     loadable_target_origin=loadable_target_origin,
                     creation_timestamp=get_current_timestamp(),
                 )
+                try:
+                    self._logger.info(
+                        "Created gRPC server process pid=%s for location %s",
+                        server_process.pid,
+                        code_location_origin.location_name,
+                    )
+                except Exception:
+                    pass
             except Exception:
                 self._active_entries[origin_id] = ErrorRegistryEntry(
                     error=serializable_error_info_from_exc_info(sys.exc_info()),

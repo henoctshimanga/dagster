@@ -1163,9 +1163,12 @@ class WorkspaceProcessContext(IWorkspaceProcessContext[WorkspaceRequestContext])
             self._current_workspace.code_location_entries[name].origin, reload=True
         )
         with self._lock:
-            # Relying on GC to clean up the old location once nothing else
-            # is referencing it
+            old_entry = self._current_workspace.code_location_entries.get(name)
             self._current_workspace = self._current_workspace.with_code_location(name, new_entry)
+
+        # Explicitly clean up the old location instead of relying on GC
+        if old_entry and old_entry.code_location:
+            old_entry.code_location.cleanup()
 
     def shutdown_code_location(self, name: str) -> None:
         with self._lock:
