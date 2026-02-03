@@ -52,7 +52,7 @@ from dagster._core.storage.dagster_run import DagsterRun, DagsterRunStatus, Runs
 from dagster._core.storage.tags import RUN_KEY_TAG, SENSOR_NAME_TAG
 from dagster._core.telemetry import SENSOR_RUN_CREATED, hash_name, log_action
 from dagster._core.utils import make_new_backfill_id, make_new_run_id
-from dagster._core.workspace.context import IWorkspaceProcessContext
+from dagster._core.workspace.context import BaseWorkspaceRequestContext, IWorkspaceProcessContext
 from dagster._daemon.utils import DaemonErrorCapture
 from dagster._scheduler.stale import resolve_stale_or_missing_assets
 from dagster._time import get_current_datetime, get_current_timestamp
@@ -406,12 +406,11 @@ def execute_sensor_iteration(
 ):
     instance = workspace_process_context.instance
 
-    current_workspace = {
-        location_entry.origin.location_name: location_entry
-        for location_entry in workspace_process_context.create_request_context()
-        .get_code_location_entries()
-        .values()
-    }
+    with workspace_process_context.create_request_context() as workspace_request_context:
+        current_workspace = {
+            location_entry.origin.location_name: location_entry
+            for location_entry in workspace_request_context.get_code_location_entries().values()
+        }
 
     all_sensor_states = {
         sensor_state.selector_id: sensor_state
@@ -438,6 +437,9 @@ def execute_sensor_iteration(
     if not sensors:
         yield
         return
+
+    if sensor_tick_futures is not None:
+        _prune_sensor_tick_futures(sensor_tick_futures, sensors)
 
     for sensor in sensors.values():
         sensor_name = sensor.name
@@ -586,71 +588,72 @@ def _process_tick_generator(
     tick_retention_settings,
     submit_threadpool_executor: Optional[ThreadPoolExecutor],
 ):
-    instance = workspace_process_context.instance
-    error_info = None
-    now = get_current_datetime()
-    sensor_state = check.not_none(
-        instance.get_instigator_state(
-            remote_sensor.get_remote_origin_id(), remote_sensor.selector_id
+    with workspace_process_context.create_request_context() as workspace_request_context:
+        instance = workspace_process_context.instance
+        error_info = None
+        now = get_current_datetime()
+        sensor_state = check.not_none(
+            instance.get_instigator_state(
+                remote_sensor.get_remote_origin_id(), remote_sensor.selector_id
+            )
         )
-    )
-    if is_under_min_interval(sensor_state, remote_sensor):
-        # check the since we might have been queued before processing
-        return
-    else:
-        mark_sensor_state_for_tick(instance, remote_sensor, sensor_state, now)
+        if is_under_min_interval(sensor_state, remote_sensor):
+            # check the since we might have been queued before processing
+            return
+        else:
+            mark_sensor_state_for_tick(instance, remote_sensor, sensor_state, now)
 
-    try:
-        # get the tick that we should be evaluating for
-        tick = _get_evaluation_tick(
-            instance,
-            remote_sensor,
-            _sensor_instigator_data(sensor_state),
-            now.timestamp(),
-            logger,
-        )
+        try:
+            # get the tick that we should be evaluating for
+            tick = _get_evaluation_tick(
+                instance,
+                remote_sensor,
+                _sensor_instigator_data(sensor_state),
+                now.timestamp(),
+                logger,
+            )
 
-        check_for_debug_crash(sensor_debug_crash_flags, "TICK_CREATED")
+            check_for_debug_crash(sensor_debug_crash_flags, "TICK_CREATED")
 
-        with SensorLaunchContext(
-            remote_sensor,
-            tick,
-            instance,
-            logger,
-            tick_retention_settings,
-        ) as tick_context:
-            check_for_debug_crash(sensor_debug_crash_flags, "TICK_HELD")
-            tick_context.add_log_key(tick_context.log_key)
+            with SensorLaunchContext(
+                remote_sensor,
+                tick,
+                instance,
+                logger,
+                tick_retention_settings,
+            ) as tick_context:
+                check_for_debug_crash(sensor_debug_crash_flags, "TICK_HELD")
+                tick_context.add_log_key(tick_context.log_key)
 
-            with partition_loading_context(dynamic_partitions_store=instance):
-                # in cases where there is unresolved work left to do, do it
-                if len(tick.unsubmitted_run_ids_with_requests) > 0:
-                    yield from _resume_tick(
-                        workspace_process_context,
-                        tick_context,
-                        tick,
-                        remote_sensor,
-                        submit_threadpool_executor,
-                        sensor_debug_crash_flags,
-                    )
-                else:
-                    yield from _evaluate_sensor(
-                        workspace_process_context,
-                        tick_context,
-                        remote_sensor,
-                        sensor_state,
-                        submit_threadpool_executor,
-                        sensor_debug_crash_flags,
-                    )
+                with partition_loading_context(dynamic_partitions_store=instance):
+                    # in cases where there is unresolved work left to do, do it
+                    if len(tick.unsubmitted_run_ids_with_requests) > 0:
+                        yield from _resume_tick(
+                            workspace_request_context,
+                            tick_context,
+                            tick,
+                            remote_sensor,
+                            submit_threadpool_executor,
+                            sensor_debug_crash_flags,
+                        )
+                    else:
+                        yield from _evaluate_sensor(
+                            workspace_request_context,
+                            tick_context,
+                            remote_sensor,
+                            sensor_state,
+                            submit_threadpool_executor,
+                            sensor_debug_crash_flags,
+                        )
 
-    except Exception:
-        error_info = DaemonErrorCapture.process_exception(
-            exc_info=sys.exc_info(),
-            logger=logger,
-            log_message=f"Sensor daemon caught an error for sensor {remote_sensor.name}",
-        )
+        except Exception:
+            error_info = DaemonErrorCapture.process_exception(
+                exc_info=sys.exc_info(),
+                logger=logger,
+                log_message=f"Sensor daemon caught an error for sensor {remote_sensor.name}",
+            )
 
-    yield error_info
+        yield error_info
 
 
 # evaluate the tick immediately, but from within a thread.  The main thread should be able to
@@ -702,13 +705,13 @@ class SubmitRunRequestResult(NamedTuple):
 def _submit_run_request(
     run_id: str,
     run_request: RunRequest,
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     remote_sensor: RemoteSensor,
     existing_runs_by_key,
     logger,
     sensor_debug_crash_flags,
 ) -> SubmitRunRequestResult:
-    instance = workspace_process_context.instance
+    instance = workspace_request_context.instance
 
     sensor_origin = remote_sensor.get_remote_origin()
 
@@ -717,7 +720,7 @@ def _submit_run_request(
     # reload the code_location on each submission, request_context derived data can become out date
     # * non-threaded: if number of serial submissions is too many
     # * threaded: if thread sits pending in pool too long
-    code_location = _get_code_location_for_sensor(workspace_process_context, remote_sensor)
+    code_location = _get_code_location_for_sensor(workspace_request_context, remote_sensor)
     job_subset_selector = JobSubsetSelector(
         location_name=code_location.name,
         repository_name=sensor_origin.repository_origin.repository_name,
@@ -747,7 +750,7 @@ def _submit_run_request(
     error_info = None
     try:
         logger.info(f"Launching run for {remote_sensor.name}")
-        instance.submit_run(run.run_id, workspace_process_context.create_request_context())
+        instance.submit_run(run.run_id, workspace_request_context)
         logger.info(f"Completed launch of run {run.run_id} for {remote_sensor.name}")
     except Exception:
         error_info = DaemonErrorCapture.process_exception(
@@ -761,7 +764,7 @@ def _submit_run_request(
 
 
 def _resume_tick(
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     context: SensorLaunchContext,
     tick: InstigatorTick,
     remote_sensor: RemoteSensor,
@@ -789,7 +792,7 @@ def _resume_tick(
         instance=instance,
         context=context,
         remote_sensor=remote_sensor,
-        workspace_process_context=workspace_process_context,
+        workspace_request_context=workspace_request_context,
         submit_threadpool_executor=submit_threadpool_executor,
         sensor_debug_crash_flags=sensor_debug_crash_flags,
     )
@@ -804,17 +807,17 @@ def _resume_tick(
 
 
 def _get_code_location_for_sensor(
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     remote_sensor: RemoteSensor,
 ) -> CodeLocation:
     sensor_origin = remote_sensor.get_remote_origin()
-    return workspace_process_context.create_request_context().get_code_location(
+    return workspace_request_context.get_code_location(
         sensor_origin.repository_origin.code_location_origin.location_name
     )
 
 
 def _evaluate_sensor(
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     context: SensorLaunchContext,
     remote_sensor: RemoteSensor,
     state: InstigatorState,
@@ -832,86 +835,91 @@ def _evaluate_sensor(
         )
 
     context.logger.info(f"Checking for new runs for sensor: {remote_sensor.name}")
-    code_location = _get_code_location_for_sensor(workspace_process_context, remote_sensor)
+    code_location = _get_code_location_for_sensor(workspace_request_context, remote_sensor)
     repository_handle = remote_sensor.handle.repository_handle
     instigator_data = _sensor_instigator_data(state)
 
-    sensor_runtime_data = code_location.get_sensor_execution_data(
-        instance,
-        repository_handle,
-        remote_sensor.name,
-        instigator_data.last_tick_timestamp if instigator_data else None,
-        instigator_data.last_run_key if instigator_data else None,
-        instigator_data.cursor if instigator_data else None,
-        context.log_key,
-        instigator_data.last_sensor_start_timestamp if instigator_data else None,
-    )
-
-    yield
-
-    # Kept for backwards compatibility with sensor log keys that were previously created in the
-    # sensor evaluation, rather than upfront.
-    #
-    # Note that to get sensor logs for failed sensor evaluations, we force users to update their
-    # Dagster version.
-    if sensor_runtime_data.log_key:
-        context.add_log_key(sensor_runtime_data.log_key)
-
-    for asset_event in sensor_runtime_data.asset_events:
-        instance.report_runless_asset_event(asset_event)
-
-    if sensor_runtime_data.dynamic_partitions_requests:
-        _handle_dynamic_partitions_requests(
-            sensor_runtime_data.dynamic_partitions_requests, instance, context
+    sensor_runtime_data = None
+    try:
+        sensor_runtime_data = code_location.get_sensor_execution_data(
+            instance,
+            repository_handle,
+            remote_sensor.name,
+            instigator_data.last_tick_timestamp if instigator_data else None,
+            instigator_data.last_run_key if instigator_data else None,
+            instigator_data.cursor if instigator_data else None,
+            context.log_key,
+            instigator_data.last_sensor_start_timestamp if instigator_data else None,
         )
-    if not (
-        sensor_runtime_data.run_requests or sensor_runtime_data.automation_condition_evaluations
-    ):
-        if sensor_runtime_data.dagster_run_reactions:
-            _handle_run_reactions(
-                sensor_runtime_data.dagster_run_reactions,
-                instance,
-                context,
-                sensor_runtime_data.cursor,
-                remote_sensor,
-            )
-        elif sensor_runtime_data.skip_message:
-            context.logger.info(
-                f"Sensor {remote_sensor.name} skipped: {sensor_runtime_data.skip_message}"
-            )
-            context.update_state(
-                TickStatus.SKIPPED,
-                skip_reason=sensor_runtime_data.skip_message,
-                cursor=sensor_runtime_data.cursor,
-            )
-        else:
-            context.logger.info(f"No run requests returned for {remote_sensor.name}, skipping")
-            context.update_state(TickStatus.SKIPPED, cursor=sensor_runtime_data.cursor)
 
         yield
-    else:
-        yield from _handle_run_requests_and_automation_condition_evaluations(
-            raw_run_requests=sensor_runtime_data.run_requests or [],
-            automation_condition_evaluations=sensor_runtime_data.automation_condition_evaluations,
-            cursor=sensor_runtime_data.cursor,
-            context=context,
-            instance=instance,
-            remote_sensor=remote_sensor,
-            workspace_process_context=workspace_process_context,
-            submit_threadpool_executor=submit_threadpool_executor,
-            sensor_debug_crash_flags=sensor_debug_crash_flags,
-        )
 
-        if context.tick.tick_data.user_interrupted:
-            context.update_state(
-                TickStatus.SKIPPED,
-                cursor=sensor_runtime_data.cursor,
-                skip_reason="Sensor manually stopped mid-iteration.",
+        # Kept for backwards compatibility with sensor log keys that were previously created in the
+        # sensor evaluation, rather than upfront.
+        #
+        # Note that to get sensor logs for failed sensor evaluations, we force users to update their
+        # Dagster version.
+        if sensor_runtime_data.log_key:
+            context.add_log_key(sensor_runtime_data.log_key)
+
+        for asset_event in sensor_runtime_data.asset_events:
+            instance.report_runless_asset_event(asset_event)
+
+        if sensor_runtime_data.dynamic_partitions_requests:
+            _handle_dynamic_partitions_requests(
+                sensor_runtime_data.dynamic_partitions_requests, instance, context
             )
-        elif context.run_count:
-            context.update_state(TickStatus.SUCCESS, cursor=sensor_runtime_data.cursor)
+        if not (
+            sensor_runtime_data.run_requests or sensor_runtime_data.automation_condition_evaluations
+        ):
+            if sensor_runtime_data.dagster_run_reactions:
+                _handle_run_reactions(
+                    sensor_runtime_data.dagster_run_reactions,
+                    instance,
+                    context,
+                    sensor_runtime_data.cursor,
+                    remote_sensor,
+                )
+            elif sensor_runtime_data.skip_message:
+                context.logger.info(
+                    f"Sensor {remote_sensor.name} skipped: {sensor_runtime_data.skip_message}"
+                )
+                context.update_state(
+                    TickStatus.SKIPPED,
+                    skip_reason=sensor_runtime_data.skip_message,
+                    cursor=sensor_runtime_data.cursor,
+                )
+            else:
+                context.logger.info(f"No run requests returned for {remote_sensor.name}, skipping")
+                context.update_state(TickStatus.SKIPPED, cursor=sensor_runtime_data.cursor)
+
+            yield
         else:
-            context.update_state(TickStatus.SKIPPED, cursor=sensor_runtime_data.cursor)
+            yield from _handle_run_requests_and_automation_condition_evaluations(
+                raw_run_requests=sensor_runtime_data.run_requests or [],
+                automation_condition_evaluations=sensor_runtime_data.automation_condition_evaluations,
+                cursor=sensor_runtime_data.cursor,
+                context=context,
+                instance=instance,
+                remote_sensor=remote_sensor,
+                workspace_request_context=workspace_request_context,
+                submit_threadpool_executor=submit_threadpool_executor,
+                sensor_debug_crash_flags=sensor_debug_crash_flags,
+            )
+
+            if context.tick.tick_data.user_interrupted:
+                context.update_state(
+                    TickStatus.SKIPPED,
+                    cursor=sensor_runtime_data.cursor,
+                    skip_reason="Sensor manually stopped mid-iteration.",
+                )
+            elif context.run_count:
+                context.update_state(TickStatus.SUCCESS, cursor=sensor_runtime_data.cursor)
+            else:
+                context.update_state(TickStatus.SKIPPED, cursor=sensor_runtime_data.cursor)
+    finally:
+        if sensor_runtime_data is not None:
+            _release_sensor_runtime_data(sensor_runtime_data)
 
 
 def _handle_dynamic_partitions_requests(
@@ -1073,7 +1081,7 @@ def _handle_run_requests_and_automation_condition_evaluations(
     instance: DagsterInstance,
     context: SensorLaunchContext,
     remote_sensor: RemoteSensor,
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     submit_threadpool_executor: Optional[ThreadPoolExecutor],
     sensor_debug_crash_flags: Optional[SingleInstigatorDebugCrashFlags] = None,
 ):
@@ -1108,16 +1116,20 @@ def _handle_run_requests_and_automation_condition_evaluations(
     check_for_debug_crash(sensor_debug_crash_flags, "RUN_IDS_RESERVED")
 
     run_ids_with_run_requests = list(context.tick.reserved_run_ids_with_requests)
-    yield from _submit_run_requests(
-        run_ids_with_run_requests,
-        evaluations,
-        instance,
-        context,
-        remote_sensor,
-        workspace_process_context,
-        submit_threadpool_executor,
-        sensor_debug_crash_flags,
-    )
+    try:
+        yield from _submit_run_requests(
+            run_ids_with_run_requests,
+            evaluations,
+            instance,
+            context,
+            remote_sensor,
+            workspace_request_context,
+            submit_threadpool_executor,
+            sensor_debug_crash_flags,
+        )
+    finally:
+        run_ids_with_run_requests = []
+        evaluations = []
 
 
 def _submit_run_requests(
@@ -1126,12 +1138,12 @@ def _submit_run_requests(
     instance: DagsterInstance,
     context: SensorLaunchContext,
     remote_sensor: RemoteSensor,
-    workspace_process_context: IWorkspaceProcessContext,
+    workspace_request_context: BaseWorkspaceRequestContext,
     submit_threadpool_executor: Optional[ThreadPoolExecutor],
     sensor_debug_crash_flags: Optional[SingleInstigatorDebugCrashFlags] = None,
 ):
     resolved_run_ids_with_requests = _resolve_run_requests(
-        workspace_process_context,
+        workspace_request_context.process_context,
         context,
         remote_sensor,
         raw_run_ids_with_requests,
@@ -1152,7 +1164,7 @@ def _submit_run_requests(
             return _submit_run_request(
                 run_id,
                 run_request,
-                workspace_process_context,
+                workspace_request_context,
                 remote_sensor,
                 existing_runs_by_key,
                 context.logger,
@@ -1171,40 +1183,47 @@ def _submit_run_requests(
         evaluation.key: evaluation for evaluation in automation_condition_evaluations
     }
     updated_evaluation_keys = set()
-    for i, run_request_result in enumerate(gen_run_request_results):
-        yield run_request_result.error_info
+    try:
+        for i, run_request_result in enumerate(gen_run_request_results):
+            yield run_request_result.error_info
 
-        run = run_request_result.run
+            run = run_request_result.run
 
-        if isinstance(run, SkippedSensorRun):
-            skipped_runs.append(run)
-            context.add_run_info(run_id=None, run_key=run_request_result.run_key)
-        elif isinstance(run, BackfillSubmission):
-            context.add_run_info(run_id=run.backfill_id)
-        else:
-            context.add_run_info(run_id=run.run_id, run_key=run_request_result.run_key)
-            entity_keys = [*(run.asset_selection or []), *(run.asset_check_selection or [])]
-            for key in entity_keys:
-                if key in evaluations_by_key:
-                    evaluation = evaluations_by_key[key]
-                    evaluations_by_key[key] = dataclasses.replace(
-                        evaluation, run_ids=evaluation.run_ids | {run.run_id}
+            if isinstance(run, SkippedSensorRun):
+                skipped_runs.append(run)
+                context.add_run_info(run_id=None, run_key=run_request_result.run_key)
+            elif isinstance(run, BackfillSubmission):
+                context.add_run_info(run_id=run.backfill_id)
+            else:
+                context.add_run_info(run_id=run.run_id, run_key=run_request_result.run_key)
+                entity_keys = [*(run.asset_selection or []), *(run.asset_check_selection or [])]
+                for key in entity_keys:
+                    if key in evaluations_by_key:
+                        evaluation = evaluations_by_key[key]
+                        evaluations_by_key[key] = dataclasses.replace(
+                            evaluation, run_ids=evaluation.run_ids | {run.run_id}
+                        )
+                        updated_evaluation_keys.add(key)
+
+            # check if the sensor is still enabled:
+            if check_after_runs_num is not None and i % check_after_runs_num == 0:
+                if not context.sensor_is_enabled():
+                    # The user has manually stopped the sensor mid-iteration. In this case we assume
+                    # the user has a good reason for stopping the sensor (e.g. the sensor is submitting
+                    # many unintentional runs) so we stop submitting runs and will mark the tick as
+                    # skipped so that when the sensor is turned back on we don't detect this tick as incomplete
+                    # and try to submit the same runs again.
+                    context.logger.info(
+                        "Sensor has been manually stopped while submitting runs. No more runs will be submitted."
                     )
-                    updated_evaluation_keys.add(key)
-
-        # check if the sensor is still enabled:
-        if check_after_runs_num is not None and i % check_after_runs_num == 0:
-            if not context.sensor_is_enabled():
-                # The user has manually stopped the sensor mid-iteration. In this case we assume
-                # the user has a good reason for stopping the sensor (e.g. the sensor is submitting
-                # many unintentional runs) so we stop submitting runs and will mark the tick as
-                # skipped so that when the sensor is turned back on we don't detect this tick as incomplete
-                # and try to submit the same runs again.
-                context.logger.info(
-                    "Sensor has been manually stopped while submitting runs. No more runs will be submitted."
-                )
-                context.update_state(context.status, user_interrupted=True)
-                break
+                    context.update_state(context.status, user_interrupted=True)
+                    break
+    finally:
+        resolved_run_ids_with_requests = []
+        existing_runs_by_key.clear()
+        evaluations_by_key.clear()
+        updated_evaluation_keys.clear()
+        skipped_runs.clear()
 
     if (
         updated_evaluation_keys
@@ -1329,6 +1348,30 @@ def fetch_existing_runs(
         existing_runs[run_key] = run
 
     return existing_runs
+
+
+def _prune_sensor_tick_futures(
+    sensor_tick_futures: dict[str, Future], sensors: Mapping[str, RemoteSensor]
+) -> None:
+    if not sensor_tick_futures:
+        return
+    active_selector_ids = set(sensors.keys())
+    stale_selector_ids = [
+        selector_id
+        for selector_id in sensor_tick_futures
+        if selector_id not in active_selector_ids
+    ]
+    for selector_id in stale_selector_ids:
+        sensor_tick_futures.pop(selector_id, None)
+
+
+def _release_sensor_runtime_data(sensor_runtime_data: "SensorExecutionData") -> None:
+    asset_events = sensor_runtime_data.asset_events
+    if hasattr(asset_events, "clear"):
+        asset_events.clear()
+    automation_condition_evaluations = sensor_runtime_data.automation_condition_evaluations
+    if hasattr(automation_condition_evaluations, "clear"):
+        automation_condition_evaluations.clear()
 
 
 def _get_or_create_sensor_run(

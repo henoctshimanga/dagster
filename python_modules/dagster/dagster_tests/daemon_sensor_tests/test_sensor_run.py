@@ -198,6 +198,12 @@ def error_sensor(context):
     raise Exception("womp womp")
 
 
+def _build_logger():
+    logger = get_default_daemon_logger("SensorDaemon")
+    logger.setLevel(logging.INFO)
+    return logger
+
+
 NUM_CALLS = {"calls": 0}
 
 
@@ -217,6 +223,43 @@ def wrong_config_sensor(_context):
 @sensor(job_name="the_job", minimum_interval_seconds=60)
 def custom_interval_sensor(_context):
     return dg.SkipReason()
+
+
+def test_sensor_tick_futures_pruned_on_sensor_removal(instance):
+    sensor_tick_futures = {}
+    logger = _build_logger()
+
+    with ThreadPoolExecutor(max_workers=1) as threadpool_executor:
+        with create_test_daemon_workspace_context(
+            workspace_load_target=create_workspace_load_target(),
+            instance=instance,
+        ) as workspace_context:
+            list(
+                execute_sensor_iteration(
+                    workspace_context,
+                    logger,
+                    threadpool_executor=threadpool_executor,
+                    submit_threadpool_executor=None,
+                    sensor_tick_futures=sensor_tick_futures,
+                )
+            )
+            wait_for_futures(sensor_tick_futures.values())
+
+        with create_test_daemon_workspace_context(
+            workspace_load_target=create_workspace_load_target(attribute="empty_repo"),
+            instance=instance,
+        ) as workspace_context:
+            list(
+                execute_sensor_iteration(
+                    workspace_context,
+                    logger,
+                    threadpool_executor=threadpool_executor,
+                    submit_threadpool_executor=None,
+                    sensor_tick_futures=sensor_tick_futures,
+                )
+            )
+
+    assert sensor_tick_futures == {}
 
 
 @sensor(job_name="the_job")
@@ -909,6 +952,11 @@ def the_repo():
         job_no_tags_with_run_tags,
         job_no_tags_with_run_tags_sensor,
     ]
+
+
+@dg.repository
+def empty_repo():
+    return [the_job]
 
 
 @dg.repository

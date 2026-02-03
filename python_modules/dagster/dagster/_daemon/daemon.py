@@ -5,14 +5,13 @@ import random
 import sys
 import time
 import uuid
+from typing import Any, Generic, Optional, TypeAlias, TypeVar, Union
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from enum import Enum
 from threading import Event
-from typing import Any, Generic, Optional, TypeAlias, TypeVar, Union
-
 from dagster import (
     DagsterInstance,
     _check as check,
@@ -33,6 +32,10 @@ from dagster._daemon.utils import DaemonErrorCapture
 from dagster._scheduler.scheduler import execute_scheduler_iteration_loop
 from dagster._time import get_current_datetime
 from dagster._utils.error import SerializableErrorInfo, serializable_error_info_from_exc_info
+from dagster._utils.container import (
+    UNCONSTRAINED_CGROUP_MEMORY_LIMIT,
+    retrieve_containerized_utilization_metrics,
+)
 
 
 def get_default_daemon_logger(daemon_name) -> logging.Logger:
@@ -42,6 +45,9 @@ def get_default_daemon_logger(daemon_name) -> logging.Logger:
 DAEMON_HEARTBEAT_ERROR_LIMIT = 5  # Show at most 5 errors
 TELEMETRY_LOGGING_INTERVAL = 3600 * 24  # Interval (in seconds) at which to log that daemon is alive
 _telemetry_daemon_session_id = str(uuid.uuid4())
+DEFAULT_MEMORY_LOG_INTERVAL_SECONDS = int(
+    os.getenv("DAGSTER_DAEMON_MEMORY_LOGGING_INTERVAL_SECONDS", "300")
+)
 
 
 def _get_error_sleep_interval():
@@ -65,12 +71,14 @@ TContext = TypeVar("TContext", bound=IWorkspaceProcessContext)
 class DagsterDaemon(AbstractContextManager, ABC, Generic[TContext]):
     _logger: logging.Logger
     _last_heartbeat_time: Optional[datetime.datetime]
+    _last_memory_log_time: Optional[datetime.datetime]
 
     def __init__(self):
         self._logger = get_default_daemon_logger(type(self).__name__)
 
         self._last_heartbeat_time = None
         self._last_log_time = None
+        self._last_memory_log_time = None
         self._errors = deque(
             maxlen=DAEMON_HEARTBEAT_ERROR_LIMIT
         )  # (SerializableErrorInfo, timestamp) tuples
@@ -191,6 +199,8 @@ class DagsterDaemon(AbstractContextManager, ABC, Generic[TContext]):
 
         self._last_heartbeat_time = curr_time
 
+        self._maybe_log_memory(curr_time)
+
         instance.add_daemon_heartbeat(
             DaemonHeartbeat(
                 curr_time.timestamp(),
@@ -209,6 +219,56 @@ class DagsterDaemon(AbstractContextManager, ABC, Generic[TContext]):
                 metadata={"DAEMON_SESSION_ID": get_telemetry_daemon_session_id()},
             )
             self._last_log_time = curr_time
+
+    def _maybe_log_memory(self, curr_time: datetime.datetime) -> None:
+        if DEFAULT_MEMORY_LOG_INTERVAL_SECONDS <= 0:
+            return
+
+        if (
+            self._last_memory_log_time
+            and (curr_time - self._last_memory_log_time).total_seconds()
+            < DEFAULT_MEMORY_LOG_INTERVAL_SECONDS
+        ):
+            return
+
+        metrics = retrieve_containerized_utilization_metrics(logger=None)
+        memory_usage = metrics.get("memory_usage")
+        memory_limit = metrics.get("memory_limit")
+
+        if memory_usage is None:
+            try:
+                import resource
+
+                rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                # ru_maxrss is bytes on macOS and kilobytes on Linux.
+                memory_usage = rss_kb if sys.platform == "darwin" else rss_kb * 1024
+            except Exception:
+                memory_usage = None
+
+        if memory_usage is None:
+            return
+
+        memory_limit_bytes = (
+            None
+            if memory_limit in (None, UNCONSTRAINED_CGROUP_MEMORY_LIMIT)
+            else memory_limit
+        )
+
+        def _to_mib(value: float) -> float:
+            return value / (1024 * 1024)
+
+        if memory_limit_bytes:
+            percent = (memory_usage / memory_limit_bytes) * 100
+            self._logger.info(
+                "Daemon memory usage %.1f MiB of %.1f MiB (%.1f%%)",
+                _to_mib(memory_usage),
+                _to_mib(memory_limit_bytes),
+                percent,
+            )
+        else:
+            self._logger.info("Daemon memory usage %.1f MiB", _to_mib(memory_usage))
+
+        self._last_memory_log_time = curr_time
 
     @abstractmethod
     def core_loop(

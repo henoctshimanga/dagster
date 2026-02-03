@@ -1,4 +1,5 @@
 import logging
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -40,6 +41,7 @@ from dagster._core.storage.tags import PARTITION_NAME_TAG
 from dagster._core.types.pagination import PaginatedResults
 from dagster._time import get_current_datetime
 from dagster._utils.cached_method import cached_method
+from dagster_shared.utils.cached_method import CACHED_METHOD_CACHE_FIELD
 
 if TYPE_CHECKING:
     from dagster._core.definitions.partitions.definition.partitions_definition import (
@@ -51,6 +53,15 @@ if TYPE_CHECKING:
     from dagster._core.storage.partition_status_cache import AssetStatusCacheValue
 
 RECORD_BATCH_SIZE = 1000
+DEFAULT_MAX_CACHED_METHOD_ENTRIES = int(
+    os.getenv("DAGSTER_INSTANCE_QUERYER_CACHE_MAX_ENTRIES", "20000")
+)
+DEFAULT_MAX_ASSET_PARTITION_CACHE_ENTRIES = int(
+    os.getenv("DAGSTER_INSTANCE_QUERYER_ASSET_PARTITION_CACHE_MAX_ENTRIES", "20000")
+)
+DEFAULT_MAX_DYNAMIC_PARTITIONS_CACHE_ENTRIES = int(
+    os.getenv("DAGSTER_INSTANCE_QUERYER_DYNAMIC_PARTITIONS_CACHE_MAX_ENTRIES", "20000")
+)
 
 
 class CachingInstanceQueryer(DynamicPartitionsStore):
@@ -109,6 +120,7 @@ class CachingInstanceQueryer(DynamicPartitionsStore):
         from dagster._core.storage.event_log.base import AssetRecord
 
         AssetRecord.blocking_get_many(self._loading_context, asset_keys)
+        self._maybe_clear_caches()
 
     ####################
     # ASSET STATUS CACHE
@@ -253,7 +265,9 @@ class CachingInstanceQueryer(DynamicPartitionsStore):
     def get_asset_record(self, asset_key: AssetKey) -> Optional["AssetRecord"]:
         from dagster._core.storage.event_log.base import AssetRecord
 
-        return AssetRecord.blocking_get(self._loading_context, asset_key)
+        record = AssetRecord.blocking_get(self._loading_context, asset_key)
+        self._maybe_clear_caches()
+        return record
 
     def _event_type_for_key(self, asset_key: AssetKey) -> DagsterEventType:
         if self.asset_graph.get(asset_key).is_observable:
@@ -281,7 +295,9 @@ class CachingInstanceQueryer(DynamicPartitionsStore):
             asset_record = self.get_asset_record(asset_partition.asset_key)
             if asset_record is None:
                 return None
-            return asset_record.asset_entry.last_materialization_record
+            record = asset_record.asset_entry.last_materialization_record
+            self._maybe_clear_caches()
+            return record
 
         records_filter = AssetRecordsFilter(
             asset_key=asset_partition.asset_key,
@@ -308,7 +324,24 @@ class CachingInstanceQueryer(DynamicPartitionsStore):
             )
         else:
             all_records = materialization_records
-        return next(iter(all_records), None)
+        record = next(iter(all_records), None)
+        self._maybe_clear_caches()
+        return record
+
+    def _cached_method_cache_size(self) -> int:
+        cached_methods = getattr(self, CACHED_METHOD_CACHE_FIELD, {})
+        return sum(len(entries) for entries in cached_methods.values())
+
+    def _maybe_clear_caches(self) -> None:
+        if self._cached_method_cache_size() > DEFAULT_MAX_CACHED_METHOD_ENTRIES:
+            setattr(self, CACHED_METHOD_CACHE_FIELD, {})
+        if len(self._dynamic_partitions_cache) > DEFAULT_MAX_DYNAMIC_PARTITIONS_CACHE_ENTRIES:
+            self._dynamic_partitions_cache.clear()
+        asset_partition_cache_entries = sum(
+            len(entries) for entries in self._asset_partitions_cache.values()
+        )
+        if asset_partition_cache_entries > DEFAULT_MAX_ASSET_PARTITION_CACHE_ENTRIES:
+            self._asset_partitions_cache.clear()
 
     @cached_method
     def _get_latest_materialization_or_observation_storage_ids_by_asset_partition(
