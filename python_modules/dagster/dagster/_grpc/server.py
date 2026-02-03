@@ -126,6 +126,15 @@ if TYPE_CHECKING:
 EVENT_QUEUE_POLL_INTERVAL = 0.1
 
 CLEANUP_TICK = 0.5
+RUN_TERMINATION_TIMEOUT_SECONDS = int(
+    os.getenv("DAGSTER_GRPC_RUN_TERMINATION_TIMEOUT_SECONDS", "300")
+)
+RUN_PROCESS_JOIN_TIMEOUT_SECONDS = int(
+    os.getenv("DAGSTER_GRPC_RUN_PROCESS_JOIN_TIMEOUT_SECONDS", "5")
+)
+SERVER_PROCESS_SHUTDOWN_TIMEOUT_SECONDS = int(
+    os.getenv("DAGSTER_GRPC_SERVER_PROCESS_SHUTDOWN_TIMEOUT_SECONDS", "30")
+)
 
 STREAMING_CHUNK_SIZE = 4000000
 
@@ -516,6 +525,20 @@ class DagsterApiServer(DagsterApiServicer):
             self.__heartbeat_thread.join()
         self.__cleanup_thread.join()
 
+        with self._execution_lock:
+            for run_id, (process, _instance_ref) in list(self._executions.items()):
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                else:
+                    process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                if hasattr(process, "close"):
+                    process.close()
+                self._clear_run(run_id)
+
         self._exit_stack.close()
 
     def _heartbeat_thread(self, heartbeat_timeout: float) -> None:
@@ -543,6 +566,9 @@ class DagsterApiServer(DagsterApiServicer):
             runs_to_clear = []
             for run_id, (process, instance_ref) in self._executions.items():
                 if not process.is_alive():
+                    process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                    if hasattr(process, "close"):
+                        process.close()
                     with DagsterInstance.from_ref(instance_ref) as instance:
                         runs_to_clear.append(run_id)
 
@@ -557,6 +583,26 @@ class DagsterApiServer(DagsterApiServicer):
 
                         instance.report_engine_event(message, run, cls=self.__class__)
                         instance.report_run_failed(run)
+                elif (
+                    run_id in self._termination_times
+                    and RUN_TERMINATION_TIMEOUT_SECONDS > 0
+                    and time.time() - self._termination_times[run_id]
+                    > RUN_TERMINATION_TIMEOUT_SECONDS
+                ):
+                    self._logger.warning(
+                        "Run %s termination exceeded %s seconds. Forcing process shutdown.",
+                        run_id,
+                        RUN_TERMINATION_TIMEOUT_SECONDS,
+                    )
+                    process.terminate()
+                    process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                    if not process.is_alive():
+                        if hasattr(process, "close"):
+                            process.close()
+                        runs_to_clear.append(run_id)
 
             for run_id in runs_to_clear:
                 self._clear_run(run_id)
@@ -1054,6 +1100,11 @@ class DagsterApiServer(DagsterApiServicer):
         self, request: dagster_api_pb2.Empty, _context: grpc.ServicerContext
     ) -> dagster_api_pb2.ShutdownServerReply:
         try:
+            with self._execution_lock:
+                running_count = len(self._executions)
+            self._logger.info(
+                "Shutdown requested for gRPC server with %s running executions", running_count
+            )
             self._shutdown_once_executions_finish_event.set()
             return dagster_api_pb2.ShutdownServerReply(
                 serialized_shutdown_server_result=serialize_value(
@@ -1580,6 +1631,7 @@ class GrpcServerProcess:
         self._shutdown = False
         self._heartbeat = heartbeat
         self._server_process = None
+        self._logger = logging.getLogger("dagster.grpc.server_process")
 
         self.loadable_target_origin = check.opt_inst_param(
             loadable_target_origin, "loadable_target_origin", LoadableTargetOrigin
@@ -1621,6 +1673,16 @@ class GrpcServerProcess:
         self._wait_on_exit = wait_on_exit
 
     def start_server_process(self):
+        if self._server_process and self._server_process.poll() is None:
+            self._logger.warning(
+                "gRPC server process pid=%s already running; shutting down before restart",
+                self._server_process.pid,
+            )
+            self.shutdown_server_and_wait()
+
+        self._shutdown = False
+        self._waited = False
+
         server_process_kwargs: dict[str, Any] = dict(
             location_name=self._location_name,
             loadable_target_origin=self._loadable_target_origin,
@@ -1660,6 +1722,16 @@ class GrpcServerProcess:
             raise CouldNotStartServerProcess(port=self.port, socket=self.socket)
         else:
             self._server_process = server_process
+            try:
+                self._logger.info(
+                    "Started gRPC server process pid=%s port=%s socket=%s location=%s",
+                    self._server_process.pid,
+                    self.port,
+                    self.socket,
+                    self._location_name,
+                )
+            except Exception:
+                pass
 
     @property
     def server_process(self) -> subprocess.Popen:
@@ -1691,6 +1763,35 @@ class GrpcServerProcess:
                     self.create_client().shutdown_server()
                 except DagsterUserCodeUnreachableError:
                     pass
+
+    def shutdown_server_and_wait(
+        self, timeout: Optional[int] = None, force_kill: bool = True
+    ) -> bool:
+        self.shutdown_server()
+        if not self._server_process:
+            return True
+        timeout = SERVER_PROCESS_SHUTDOWN_TIMEOUT_SECONDS if timeout is None else timeout
+        if self.server_process.poll() is None:
+            try:
+                self.server_process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if force_kill:
+                    self._logger.warning(
+                        "gRPC server process pid=%s did not exit after %s seconds; terminating",
+                        self.server_process.pid,
+                        timeout,
+                    )
+                    self.server_process.terminate()
+                    try:
+                        self.server_process.wait(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        self._logger.error(
+                            "gRPC server process pid=%s did not terminate; killing",
+                            self.server_process.pid,
+                        )
+                        self.server_process.kill()
+                        self.server_process.wait(timeout=RUN_PROCESS_JOIN_TIMEOUT_SECONDS)
+        return self.server_process.poll() is not None
 
     def __del__(self):
         if self._server_process and self._shutdown is False and not self._heartbeat:

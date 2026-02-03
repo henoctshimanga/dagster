@@ -23,6 +23,7 @@ from dagster._grpc.client import DagsterGrpcClient
 from dagster._grpc.constants import GrpcServerCommand
 from dagster._grpc.server import ExecuteExternalJobArgs, open_server_process, wait_for_grpc_server
 from dagster._grpc.types import (
+    GetCurrentRunsResult,
     JobSubsetSnapshotArgs,
     ListRepositoriesResponse,
     SensorExecutionArgs,
@@ -40,6 +41,17 @@ def entrypoints():
         ["dagster", "api", "grpc"],
         ["dagster", "code-server", "start"],
     ]
+
+
+def _wait_for_no_current_runs(client: DagsterGrpcClient, timeout: float = 30) -> None:
+    start_time = time.time()
+    while True:
+        current_runs = dg.deserialize_value(client.get_current_runs(), GetCurrentRunsResult).current_runs
+        if not current_runs:
+            return
+        if time.time() - start_time > timeout:
+            raise Exception("Timed out waiting for gRPC server to clear current runs")
+        time.sleep(0.5)
 
 
 @pytest.mark.parametrize("entrypoint", entrypoints())
@@ -842,6 +854,55 @@ def test_load_with_secrets_loader_no_instance_ref(entrypoint):
                 finally:
                     client.shutdown_server()
                     process.communicate(timeout=30)
+
+
+@pytest.mark.parametrize("entrypoint", entrypoints())
+def test_run_cleanup_on_success_and_failure(entrypoint):
+    port = find_free_port()
+    python_file = dg.file_relative_path(__file__, "grpc_repo.py")
+    client = DagsterGrpcClient(port=port)
+
+    subprocess_args = entrypoint + [
+        "--port",
+        str(port),
+        "--python-file",
+        python_file,
+    ]
+
+    process = subprocess.Popen(subprocess_args)
+    try:
+        wait_for_grpc_server(process, client, subprocess_args)
+        with dg.instance_for_test() as instance:
+            for job_name in ["long_running_job", "failing_job"]:
+                run = create_run_for_test(instance, job_name=job_name)
+                job_origin = RemoteJobOrigin(
+                    job_name=job_name,
+                    repository_origin=RemoteRepositoryOrigin(
+                        repository_name="bar_repo",
+                        code_location_origin=RegisteredCodeLocationOrigin("not_used"),
+                    ),
+                )
+                res = dg.deserialize_value(
+                    client.start_run(
+                        ExecuteExternalJobArgs(
+                            job_origin=job_origin,
+                            run_id=run.run_id,
+                            instance_ref=instance.get_ref(),
+                        )
+                    ),
+                    StartRunResult,
+                )
+                assert res.success
+                finished_run = poll_for_finished_run(instance, run.run_id)
+                assert finished_run
+                assert finished_run.status in {
+                    DagsterRunStatus.SUCCESS,
+                    DagsterRunStatus.FAILURE,
+                }
+                _wait_for_no_current_runs(client)
+    finally:
+        client.shutdown_server()
+        process.communicate(timeout=30)
 
 
 @pytest.mark.parametrize("entrypoint", entrypoints())

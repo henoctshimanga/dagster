@@ -88,6 +88,27 @@ def error_partition_tags_fn(_partition):
     raise Exception("womp womp")
 
 
+@dg.op
+def long_running_op():
+    time.sleep(2)
+    return 1
+
+
+@dg.job(name="long_running_job")
+def long_running_job():
+    long_running_op()
+
+
+@dg.op
+def failing_op():
+    raise Exception("boom")
+
+
+@dg.job(name="failing_job")
+def failing_job():
+    failing_op()
+
+
 @dg.repository
 def bar_repo():
     return {
@@ -95,6 +116,8 @@ def bar_repo():
             "foo": define_foo_job,
             "bar": lambda: bar_job,
             "baz": lambda: baz_job,
+            "long_running_job": lambda: long_running_job,
+            "failing_job": lambda: failing_job,
         },
         "schedules": define_bar_schedules(),
         "sensors": {
